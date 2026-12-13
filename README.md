@@ -52,12 +52,26 @@ pdf2md docs/ -r --json --timeout 300   # machine-readable result, 5 min limit pe
 | `-f`, `--force`     | Overwrite existing `.md` files (otherwise they are skipped)     |
 | `-q`, `--quiet`     | Print only warnings and errors (no progress output)             |
 | `--timeout SECONDS` | Give up on any single PDF that takes longer than this; it is reported as a timeout and the next file starts |
+| `--max-chars N`     | Largest amount of text to extract from one PDF; accepts `k`/`M` suffixes (default `25M`, roughly 10,000 pages) |
 | `--json`            | Print a JSON summary of every file to stdout when done (not with `--stdout`) |
 | `--version`         | Show the version                                                |
 | `-h`, `--help`      | Show help                                                       |
 
 Errors and progress messages go to stderr, so stdout only ever holds
 Markdown (`--stdout`) or JSON (`--json`).
+
+### Size limit
+
+markitdown refuses PDFs whose text exceeds a character limit, to protect
+against hostile files that would use unbounded memory. Its built-in limit
+is about one million characters (a 350–450 page book), so pdf2md raises it to
+25 million characters by default. If a PDF still hits the limit, the error says
+so and you can raise it, or lower it when converting untrusted files:
+
+```sh
+pdf2md huge.pdf --max-chars 100M
+pdf2md untrusted.pdf --max-chars 2M
+```
 
 ### Progress on large PDFs
 
