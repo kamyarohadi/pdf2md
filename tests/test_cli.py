@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import io
+import json
+import sys
+import time
 from pathlib import Path
 
 import pytest
 
-from pdf2md import __version__
+from pdf2md import __version__, cli
 from pdf2md.cli import main
 
 
@@ -130,3 +134,180 @@ def test_stdout_and_output_are_exclusive(pdf_factory, tmp_path):
     with pytest.raises(SystemExit) as exc:
         main([str(pdf), "--stdout", "-o", str(tmp_path / "x.md")])
     assert exc.value.code == 2
+
+
+# --- progress, --quiet, --timeout, --json, exit codes ----------------------
+
+
+@pytest.fixture
+def slow_worker(monkeypatch):
+    """Use a converter that sleeps PDF2MD_TEST_DELAY seconds on 'slow*' files."""
+    import slow_worker as sw
+
+    monkeypatch.setattr(cli, "WORKER_TARGET", sw.slow_worker_main)
+
+    def set_delay(seconds: float) -> None:
+        monkeypatch.setenv("PDF2MD_TEST_DELAY", str(seconds))
+
+    return set_delay
+
+
+def test_progress_shows_position_pages_size_and_duration(pdf_factory, capsys):
+    a = pdf_factory("a.pdf", "Alpha")
+    b = pdf_factory("b.pdf", "Bravo")
+    assert main([str(a), str(b)]) == 0
+    err = capsys.readouterr().err
+    assert f"[1/2] Converting {a} (1 page, " in err
+    assert f"[2/2] Converting {b} (1 page, " in err
+    assert f"{a} -> {a.with_suffix('.md')} (" in err
+    assert "2 converted, 0 skipped, 0 failed" in err
+
+
+def test_single_file_has_no_position_prefix(pdf_factory, capsys):
+    pdf = pdf_factory("one.pdf")
+    assert main([str(pdf)]) == 0
+    err = capsys.readouterr().err
+    assert f"Converting {pdf} (1 page, " in err
+    assert "[1/1]" not in err
+
+
+def test_quiet_hides_progress_but_keeps_errors(tmp_path, pdf_factory, capsys):
+    good = pdf_factory("good.pdf")
+    missing = tmp_path / "missing.pdf"
+    assert main([str(good), str(missing), "-q"]) == 1
+    err = capsys.readouterr().err
+    assert "Converting" not in err
+    assert "converted" not in err
+    assert "does not exist" in err
+    assert good.with_suffix(".md").exists()
+
+
+def test_heartbeat_when_stderr_is_not_a_terminal(
+    pdf_factory, capsys, monkeypatch, slow_worker
+):
+    slow_worker(0.6)
+    monkeypatch.setattr(cli, "HEARTBEAT_SECONDS", 0.2)
+    pdf = pdf_factory("slow.pdf")
+    assert main([str(pdf)]) == 0
+    err = capsys.readouterr().err
+    assert f"pdf2md: still converting {pdf} (" in err
+    assert "\r" not in err
+
+
+def test_spinner_when_stderr_is_a_terminal(pdf_factory, monkeypatch, slow_worker):
+    class FakeTTY(io.StringIO):
+        encoding = "utf-8"
+
+        def isatty(self):
+            return True
+
+    slow_worker(0.4)
+    fake = FakeTTY()
+    monkeypatch.setattr(sys, "stderr", fake)
+    pdf = pdf_factory("slow.pdf")
+    assert main([str(pdf)]) == 0
+    err = fake.getvalue()
+    assert "\r⠋ converting slow.pdf (" in err
+    assert "still converting" not in err
+
+
+def test_quiet_suppresses_heartbeat(pdf_factory, capsys, monkeypatch, slow_worker):
+    slow_worker(0.5)
+    monkeypatch.setattr(cli, "HEARTBEAT_SECONDS", 0.1)
+    pdf = pdf_factory("slow.pdf")
+    assert main([str(pdf), "--quiet"]) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_timeout_skips_slow_file_and_continues(pdf_factory, capsys, slow_worker):
+    slow_worker(30)
+    slow = pdf_factory("slow.pdf")
+    fast = pdf_factory("fast.pdf")
+    start = time.monotonic()
+    assert main([str(slow), str(fast), "--timeout", "0.5"]) == 3
+    assert time.monotonic() - start < 15
+    err = capsys.readouterr().err
+    assert "timed out after" in err
+    assert "1 timed out" in err
+    assert not slow.with_suffix(".md").exists()
+    assert fast.with_suffix(".md").read_text() == "converted fast.pdf\n"
+
+
+def test_timeout_wins_over_failure_exit_code(tmp_path, pdf_factory, slow_worker):
+    slow_worker(30)
+    slow = pdf_factory("slow.pdf")
+    missing = tmp_path / "missing.pdf"
+    assert main([str(slow), str(missing), "--timeout", "0.3"]) == 3
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "abc"])
+def test_invalid_timeout_is_usage_error(pdf_factory, value):
+    pdf = pdf_factory("x.pdf")
+    with pytest.raises(SystemExit) as exc:
+        main([str(pdf), "--timeout", value])
+    assert exc.value.code == 2
+
+
+def test_json_reports_every_file(tmp_path, pdf_factory, capsys):
+    good = pdf_factory("good.pdf", "Alpha")
+    kept = pdf_factory("kept.pdf")
+    kept.with_suffix(".md").write_text("old")
+    bad = tmp_path / "bad.pdf"
+    bad.write_bytes(b"not a pdf")
+    missing = tmp_path / "missing.pdf"
+
+    code = main([str(good), str(kept), str(bad), str(missing), "--json"])
+    assert code == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["exit_code"] == 1
+    assert out["summary"] == {
+        "converted": 1, "skipped": 1, "failed": 2, "timeout": 0
+    }
+    by_input = {r["input"]: r for r in out["files"]}
+    assert by_input[str(good)]["status"] == "converted"
+    assert by_input[str(good)]["output"] == str(good.with_suffix(".md"))
+    assert by_input[str(good)]["pages"] == 1
+    assert by_input[str(good)]["seconds"] >= 0
+    assert by_input[str(kept)]["status"] == "skipped"
+    assert by_input[str(bad)]["status"] == "failed"
+    assert "PDF header" in by_input[str(bad)]["error"]
+    assert by_input[str(missing)]["error"] == "does not exist"
+
+
+def test_json_reports_timeout(pdf_factory, capsys, slow_worker):
+    slow_worker(30)
+    slow = pdf_factory("slow.pdf")
+    assert main([str(slow), "--json", "--timeout", "0.3"]) == 3
+    out = json.loads(capsys.readouterr().out)
+    (entry,) = out["files"]
+    assert entry["status"] == "timeout"
+    assert entry["output"] is None
+    assert out["summary"]["timeout"] == 1
+
+
+def test_json_for_empty_folder(tmp_path, capsys):
+    (tmp_path / "empty").mkdir()
+    assert main([str(tmp_path / "empty"), "--json"]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out == {
+        "files": [],
+        "summary": {"converted": 0, "skipped": 0, "failed": 0, "timeout": 0},
+        "exit_code": 1,
+    }
+
+
+def test_json_and_stdout_are_exclusive(pdf_factory):
+    pdf = pdf_factory("x.pdf")
+    with pytest.raises(SystemExit) as exc:
+        main([str(pdf), "--json", "--stdout"])
+    assert exc.value.code == 2
+
+
+def test_help_explains_progress_exit_codes_and_agents(capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["--help"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    for text in ("--quiet", "--timeout SECONDS", "--json", "progress:",
+                 "still converting", "exit codes:", "for scripts and AI agents:"):
+        assert text in out
