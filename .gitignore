@@ -1,0 +1,29 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Environment / secrets
+.env
+.env*
+
+# Claude Code
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+**/.claude/
+
+# Generated Markdown output (keep README.md and any docs at the repo root)
+*.md
+!/*.md
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store

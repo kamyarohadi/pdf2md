@@ -1,0 +1,30 @@
+[project]
+name = "pdf2md"
+version = "0.1.0"
+description = "Convert PDF files to Markdown using Microsoft's markitdown."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "kamyarohadi" }]
+requires-python = ">=3.10"
+dependencies = [
+    "markitdown[pdf]>=0.1.0",
+]
+
+[project.urls]
+Repository = "https://github.com/kamyarohadi/pdf2md"
+
+[project.scripts]
+pdf2md = "pdf2md.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
