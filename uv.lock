@@ -861,7 +861,7 @@ wheels = [
 
 [[package]]
 name = "pdf2md"
-version = "0.2.0"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "markitdown", extra = ["pdf"] },
@@ -873,7 +873,7 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "markitdown", extras = ["pdf"], specifier = ">=0.1.0" }]
+requires-dist = [{ name = "markitdown", extras = ["pdf"], specifier = ">=0.1.10" }]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=9.2.0" }]

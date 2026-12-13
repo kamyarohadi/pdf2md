@@ -311,3 +311,54 @@ def test_help_explains_progress_exit_codes_and_agents(capsys):
     for text in ("--quiet", "--timeout SECONDS", "--json", "progress:",
                  "still converting", "exit codes:", "for scripts and AI agents:"):
         assert text in out
+
+
+# --- --max-chars -------------------------------------------------------------
+
+
+def test_max_chars_limit_fails_with_hint(pdf_factory, capsys):
+    pdf = pdf_factory("long.pdf", "This line is longer than the tiny limit")
+    assert main([str(pdf), "--max-chars", "10"]) == 1
+    err = capsys.readouterr().err
+    assert "character limit exceeded" in err
+    assert "limit: 10 characters; raise it with --max-chars" in err
+    assert not pdf.with_suffix(".md").exists()
+
+
+def test_max_chars_hint_in_json(pdf_factory, capsys):
+    pdf = pdf_factory("long.pdf", "This line is longer than the tiny limit")
+    assert main([str(pdf), "--max-chars", "10", "--json"]) == 1
+    (entry,) = json.loads(capsys.readouterr().out)["files"]
+    assert entry["status"] == "failed"
+    assert "raise it with --max-chars" in entry["error"]
+
+
+def test_max_chars_large_enough_converts(pdf_factory):
+    pdf = pdf_factory("ok.pdf", "Short text")
+    assert main([str(pdf), "--max-chars", "1k"]) == 0
+    assert "Short text" in pdf.with_suffix(".md").read_text()
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [("500", 500), ("500k", 500_000), ("50M", 50_000_000), ("2.5m", 2_500_000),
+     ("1_000", 1_000)],
+)
+def test_char_count_parsing(value, expected):
+    assert cli._char_count(value) == expected
+
+
+@pytest.mark.parametrize("value", ["0", "-5", "abc", "10x"])
+def test_invalid_max_chars_is_usage_error(pdf_factory, value):
+    pdf = pdf_factory("x.pdf")
+    with pytest.raises(SystemExit) as exc:
+        main([str(pdf), "--max-chars", value])
+    assert exc.value.code == 2
+
+
+def test_help_documents_max_chars(capsys):
+    with pytest.raises(SystemExit):
+        main(["--help"])
+    out = capsys.readouterr().out
+    assert "--max-chars N" in out
+    assert "default: 25M" in out

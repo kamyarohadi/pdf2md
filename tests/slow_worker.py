@@ -15,11 +15,12 @@ def slow_worker_main(conn) -> None:
     conn.send(("ready", None))
     while True:
         try:
-            path = conn.recv()
+            request = conn.recv()
         except EOFError:
             return
-        if path is None:
+        if request is None:
             return
+        path, _max_chars = request
         # Only files whose name contains "slow" are delayed.
         if "slow" in os.path.basename(path):
             time.sleep(delay)

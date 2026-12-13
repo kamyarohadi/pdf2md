@@ -27,6 +27,14 @@ EXIT_INTERRUPTED = 130
 HEARTBEAT_SECONDS = 15.0
 SPINNER_INTERVAL = 0.1
 
+# Default cap on the Markdown produced from one PDF, in characters. markitdown
+# ships with a much lower cap (about 1M characters of text, i.e. a 350-450 page
+# book); its limits guard against hostile PDFs that would use unbounded memory.
+DEFAULT_MAX_CHARS = 25_000_000
+# markitdown reads each page twice (pdfplumber and pdfminer) and counts every
+# glyph it reads, so its glyph budget must be about twice the text we expect.
+GLYPHS_PER_CHAR = 2
+
 HELP_EPILOG = f"""\
 progress:
   Before each file, pdf2md prints its position, page count and size, e.g.
@@ -74,6 +82,33 @@ def _positive_seconds(value: str) -> float:
     if not seconds > 0:
         raise argparse.ArgumentTypeError("must be greater than 0")
     return seconds
+
+
+def _char_count(value: str) -> int:
+    """Parse a positive character count, allowing k/M suffixes (500k, 50M)."""
+    text = value.strip().lower().replace("_", "")
+    scale = 1
+    if text.endswith("k"):
+        scale, text = 1_000, text[:-1]
+    elif text.endswith("m"):
+        scale, text = 1_000_000, text[:-1]
+    try:
+        count = int(float(text) * scale)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"invalid character count: '{value}' (examples: 500000, 500k, 50M)"
+        )
+    if count <= 0:
+        raise argparse.ArgumentTypeError("must be greater than 0")
+    return count
+
+
+def _format_count(count: int) -> str:
+    if count % 1_000_000 == 0:
+        return f"{count // 1_000_000}M"
+    if count % 1_000 == 0:
+        return f"{count // 1_000}k"
+    return str(count)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -128,6 +163,18 @@ def build_parser() -> argparse.ArgumentParser:
             "give up on any single PDF that takes longer than this "
             "(default: no limit); it is reported as a timeout and the next "
             "file starts"
+        ),
+    )
+    parser.add_argument(
+        "--max-chars",
+        metavar="N",
+        type=_char_count,
+        default=DEFAULT_MAX_CHARS,
+        help=(
+            "largest amount of text to extract from one PDF, in characters; "
+            "accepts k and M suffixes (default: "
+            f"{_format_count(DEFAULT_MAX_CHARS)}, roughly 10,000 pages). "
+            "Larger PDFs fail with a 'character limit exceeded' error"
         ),
     )
     parser.add_argument(
@@ -269,7 +316,7 @@ def _worker_main(conn) -> None:
     # Keep stray prints from libraries out of the parent's Markdown/JSON.
     sys.stdout = sys.stderr
     try:
-        from markitdown import MarkItDown
+        from markitdown import MarkItDown, PdfLimits
 
         converter = MarkItDown(enable_plugins=False)
     except Exception as exc:
@@ -279,13 +326,18 @@ def _worker_main(conn) -> None:
 
     while True:
         try:
-            path = conn.recv()
+            request = conn.recv()
         except EOFError:
             return
-        if path is None:
+        if request is None:
             return
+        path, max_chars = request
+        limits = PdfLimits(
+            max_total_chars=max_chars * GLYPHS_PER_CHAR,
+            max_output_chars=max_chars,
+        )
         try:
-            text = converter.convert(path).text_content
+            text = converter.convert(path, pdf_limits=limits).text_content
         except Exception as exc:  # markitdown raises a variety of errors
             conn.send(("error", str(exc) or type(exc).__name__))
         else:
@@ -321,9 +373,9 @@ class ConverterWorker:
             self.kill()
             raise RuntimeError(payload)
 
-    def submit(self, pdf: Path) -> None:
+    def submit(self, pdf: Path, max_chars: int) -> None:
         self.start()
-        self._conn.send(str(pdf))
+        self._conn.send((str(pdf), max_chars))
 
     def poll(self, timeout: float) -> tuple[str, str] | None:
         """Wait up to `timeout` seconds for a result: (kind, text) or None."""
@@ -422,11 +474,11 @@ class Progress:
 
 
 def _run_one(worker: ConverterWorker, progress: Progress, pdf: Path,
-             timeout: float | None) -> tuple[str, str, float]:
+             timeout: float | None, max_chars: int) -> tuple[str, str, float]:
     """Convert one PDF. Returns (status, markdown-or-error, seconds)."""
     worker.start()  # start-up time does not count towards --timeout
     start = time.monotonic()
-    worker.submit(pdf)
+    worker.submit(pdf, max_chars)
     try:
         while True:
             elapsed = time.monotonic() - start
@@ -532,7 +584,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             progress.start(index, len(jobs), job.pdf, pages, size)
             try:
                 status, payload, seconds = _run_one(
-                    worker, progress, job.pdf, args.timeout
+                    worker, progress, job.pdf, args.timeout, args.max_chars
                 )
             except RuntimeError as exc:  # the converter could not start
                 _err(str(exc))
@@ -547,6 +599,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 timeouts += 1
                 continue
             if status == "failed":
+                if ("total character limit" in payload
+                        or "output character limit" in payload):
+                    payload += (
+                        f" (limit: {_format_count(args.max_chars)} characters;"
+                        " raise it with --max-chars)"
+                    )
                 _err(f"failed to convert '{job.pdf}': {payload}")
                 record(source, "failed", pages=pages, seconds=seconds,
                        error=payload)
